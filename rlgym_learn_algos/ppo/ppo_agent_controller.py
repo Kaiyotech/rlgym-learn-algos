@@ -179,6 +179,8 @@ class PPOAgentController(
         self.iteration_start_time = cur_time
         self.timestep_collection_start_time = cur_time
         self.ts_since_last_save = 0
+        self.iteration_total_episodes = 0
+        self.iteration_truncated_episodes = 0
 
     def set_space_types(self, obs_space, action_space):
         self.obs_space = obs_space
@@ -497,6 +499,11 @@ class PPOAgentController(
             done = all(self.current_env_trajectories[env_id].dones.values())
             if done:
                 env_action_responses[env_id] = EnvActionResponse.RESET()
+                if any(self.current_env_trajectories[env_id].truncateds.values()):
+                    # increase counter of truncated episodes
+                    self.iteration_truncated_episodes += 1
+                # increase total episode counter
+                self.iteration_total_episodes += 1
             else:
                 env_action_responses[env_id] = EnvActionResponse.STEP()
         return env_action_responses
@@ -526,6 +533,17 @@ class PPOAgentController(
         trajectory_processor_data = self.experience_buffer.submit_experience(
             self.iteration_trajectories
         )
+        # Episode length statistics for this iteration
+        if self.iteration_trajectories:
+            episode_lengths = np.array(
+                [len(traj.obs_list) for traj in self.iteration_trajectories],
+                dtype=np.int64,
+            )
+            print(
+                f"{self.config.agent_controller_name}: Episode lengths this iteration -> "
+                f"min={episode_lengths.min()}, max={episode_lengths.max()}, "
+                f"mean={episode_lengths.mean():.2f}, median={np.median(episode_lengths):.2f}"
+            )
         ppo_data = self.learner.learn(self.experience_buffer)
 
         cur_time = time.perf_counter()
@@ -551,6 +569,11 @@ class PPOAgentController(
         self.iteration_timesteps = 0
         self.iteration_start_time = cur_time
         self.timestep_collection_start_time = time.perf_counter()
+        print(f"total episodes: {self.iteration_total_episodes}")
+        print(f"truncated episodes: {self.iteration_truncated_episodes}")
+        print(f"percent truncated: {self.iteration_truncated_episodes / self.iteration_total_episodes}")
+        self.iteration_total_episodes = 0
+        self.iteration_truncated_episodes = 0
 
     @torch.no_grad()
     def _update_value_predictions(self):

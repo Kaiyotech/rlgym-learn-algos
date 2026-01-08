@@ -35,6 +35,176 @@ class GAETrajectoryProcessorData:
     return_standard_deviation: float
 
 
+def _check_fake_trajectories(trajectories):
+    if os.environ.get("RLGYM_LEARN_CHECK_FAKE_TRAJECTORIES") != "1":
+        return
+    env_n_actions = os.environ.get("RLGYM_LEARN_FAKE_N_ACTIONS")
+    n_actions_override = int(env_n_actions) if env_n_actions is not None else None
+    for traj_idx, traj in enumerate(trajectories):
+        agent_id_str = str(traj.agent_id)
+        is_blue = "blue" in agent_id_str
+        is_orange = "orange" in agent_id_str
+        if not (is_blue or is_orange):
+            continue
+        obs_list = traj.obs_list
+        action_list = traj.action_list
+        reward_list = traj.reward_list
+        log_probs = traj.log_probs
+        num_steps = min(len(obs_list), len(action_list), len(reward_list), len(log_probs))
+        prev_orange_v = None
+        prev_blue_v = None
+
+        # Determine discrete action space size.
+        # Prefer explicit env override because partial trajectories may not contain the max action index.
+        if n_actions_override is not None:
+            n_actions = n_actions_override
+        else:
+            max_action_in_traj = None
+            for a in action_list:
+                if isinstance(a, (list, tuple)) and a:
+                    a0 = a[0]
+                else:
+                    a0 = a.item() if hasattr(a, "item") else a
+                try:
+                    a0_val = float(a0)
+                except Exception:
+                    continue
+                if max_action_in_traj is None or a0_val > max_action_in_traj:
+                    max_action_in_traj = a0_val
+            n_actions = int(max_action_in_traj) + 1 if max_action_in_traj is not None else None
+        for step in range(num_steps):
+            obs = obs_list[step]
+            action = action_list[step]
+            reward = reward_list[step]
+
+            obs_arr = np.asarray(obs)
+            if obs_arr.size == 0:
+                continue
+            flat = obs_arr.ravel()
+            v = float(flat[0])
+            if not np.all(flat == v):
+                continue
+
+            # Extract scalar action, reward, and log_prob
+            if isinstance(action, (list, tuple)) and action:
+                a_scalar = action[0]
+            else:
+                a_scalar = action.item() if hasattr(action, "item") else action
+            try:
+                a_val = float(a_scalar)
+            except Exception:
+                a_val = a_scalar
+
+            r_scalar = reward.item() if hasattr(reward, "item") else reward
+            try:
+                r_val = float(r_scalar)
+            except Exception:
+                r_val = r_scalar
+
+            log_prob = log_probs[step]
+            lp_scalar = log_prob.item() if hasattr(log_prob, "item") else log_prob
+            try:
+                lp_val = float(lp_scalar)
+            except Exception:
+                lp_val = lp_scalar
+
+            # obs encodes v at index 0; get_action uses abs(v) to compute action index.
+            abs_int_v = int(abs(round(v)))
+            if abs_int_v < 1:
+                abs_int_v = 1
+
+            if is_blue:
+                # Blue: obs_value should be positive and increase by 1 each step,
+                # but the episode may be partial so we do not require it to start at 1.
+                if v <= 0.0:
+                    print("Fake trajectory mismatch detected (blue obs sign)")
+                    print(f"trajectory_index={traj_idx}, step={step}")
+                    print(f"agent_id={traj.agent_id}")
+                    print(f"obs_value={v}, expected_positive=True")
+                    raise RuntimeError("Fake trajectory pattern mismatch (blue obs sign)")
+                if prev_blue_v is not None and abs(v - (prev_blue_v + 1.0)) > 1e-5:
+                    print("Fake trajectory mismatch detected (blue obs progression)")
+                    print(f"trajectory_index={traj_idx}, step={step}")
+                    print(f"agent_id={traj.agent_id}")
+                    print(
+                        f"prev_obs_value={prev_blue_v}, current_obs_value={v}, expected_current={prev_blue_v + 1.0}"
+                    )
+                    raise RuntimeError("Fake trajectory pattern mismatch (blue obs progression)")
+                prev_blue_v = v
+
+                if n_actions is not None and n_actions > 0:
+                    exp_action = (abs_int_v - 1) % n_actions
+                else:
+                    exp_action = abs_int_v - 1
+                exp_reward = v
+            else:
+                # Orange: obs_value should be negative and decrease by 1 each step,
+                # but the episode may be partial so we do not require it to start at -1.
+                if v >= 0.0:
+                    print("Fake trajectory mismatch detected (orange obs sign)")
+                    print(f"trajectory_index={traj_idx}, step={step}")
+                    print(f"agent_id={traj.agent_id}")
+                    print(f"obs_value={v}, expected_negative=True")
+                    raise RuntimeError("Fake trajectory pattern mismatch (orange obs sign)")
+                if prev_orange_v is not None and abs(v - (prev_orange_v - 1.0)) > 1e-5:
+                    print("Fake trajectory mismatch detected (orange obs progression)")
+                    print(f"trajectory_index={traj_idx}, step={step}")
+                    print(f"agent_id={traj.agent_id}")
+                    print(f"prev_obs_value={prev_orange_v}, current_obs_value={v}, expected_current={prev_orange_v - 1.0}")
+                    raise RuntimeError("Fake trajectory pattern mismatch (orange obs progression)")
+                prev_orange_v = v
+
+                if n_actions is not None and n_actions > 0:
+                    highest_idx = n_actions - 1
+                    exp_action = highest_idx - ((abs_int_v - 1) % n_actions)
+                else:
+                    exp_action = None
+                exp_reward = v
+
+            a_cmp = int(round(a_val)) if isinstance(a_val, (int, float)) else a_val
+            if (
+                abs(lp_val - v) > 1e-5
+                or (exp_action is not None and a_cmp != exp_action)
+                or abs(r_val - exp_reward) > 1e-5
+            ):
+                print("Fake trajectory mismatch detected")
+                print(f"trajectory_index={traj_idx}, step={step}")
+                print(f"agent_id={traj.agent_id}")
+                print(f"obs_value={v}")
+                print(f"action={action}, reward={reward}, log_prob={log_prob}")
+                print(
+                    f"expected_action={exp_action}, expected_reward={exp_reward}, expected_log_prob={v}"
+                )
+                raise RuntimeError("Fake trajectory pattern mismatch")
+
+
+def _debug_walk_trajectories(trajectories):
+    if os.environ.get("RLGYM_LEARN_DEBUG_TRAJECTORIES") != "1":
+        return
+    for traj_idx, traj in enumerate(trajectories):
+        print(f"\nTrajectory {traj_idx}, agent_id={traj.agent_id}")
+        obs_list = traj.obs_list
+        action_list = traj.action_list
+        reward_list = traj.reward_list
+        log_probs = traj.log_probs
+        num_steps = min(len(obs_list), len(action_list), len(reward_list), len(log_probs))
+        step = 0
+        while step < num_steps:
+            obs = obs_list[step]
+            action = action_list[step]
+            reward = reward_list[step]
+            log_prob = log_probs[step]
+            print(
+                f"step={step}, obs={obs}, action={action}, reward={reward}, log_prob={log_prob}"
+            )
+            cmd = input("[Enter=next step, n=next trajectory, q=quit] ").strip().lower()
+            if cmd == "q":
+                return
+            if cmd == "n":
+                break
+            step += 1
+
+
 class GAETrajectoryProcessor(
     TrajectoryProcessor[
         GAETrajectoryProcessorConfigModel,
@@ -62,6 +232,8 @@ class GAETrajectoryProcessor(
         )
 
     def process_trajectories(self, trajectories):
+        _check_fake_trajectories(trajectories)
+        _debug_walk_trajectories(trajectories)
         return_std = self.return_stats.std[0] if self.standardize_returns else 1
         (
             agent_id_list,
